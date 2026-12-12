@@ -54,7 +54,8 @@ src/
   components/          # Mobile-first UI
   hooks/usePi.ts       # Pi SDK loader + auth/payment helpers
   lib/
-    store.ts           # JSON persistence under /tmp/pigigs-data
+    store.ts           # marketplace state logic (async)
+    storage.ts         # Netlify Blobs on Netlify, JSON file fallback locally (/tmp/pigigs-data)
     pi.ts              # Server-side Pi Platform approve/complete
     seed.ts            # Realistic starter gigs
     types.ts

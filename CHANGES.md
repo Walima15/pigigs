@@ -8,8 +8,8 @@ New local app at `/workspace/pigigs` for **Pi Next Hackathon 2026**.
 
 ### Stack
 - Next.js 16.5 + TypeScript + Tailwind CSS v4
-- Vitest (10 tests, all passing)
-- JSON persistence under `/tmp/pigigs-data` (seeded demo gigs)
+- Vitest (19 tests, all passing)
+- Persistence: Netlify Blobs (@netlify/blobs, store "pigigs-data", strong consistency) on Netlify; JSON file fallback under /tmp/pigigs-data locally and in tests (seeded demo gigs)
 - Pi SDK v2.0 client + Platform API approve/complete server routes
 - Sandbox Demo Mode when `PI_API_KEY` is absent (desktop-judge friendly)
 
@@ -23,7 +23,7 @@ New local app at `/workspace/pigigs` for **Pi Next Hackathon 2026**.
 7. Distinct violet/white/gold consumer mobile UI (not OrbitPay / not Kwacha Check)
 
 ### Verification
-- `npm test` → **10/10 passed**
+- `npm test` → **19/19 passed**
 - `npm run build` → **success** (0 TS errors)
 - Screenshots:
   - `docs/desktop-preview.png` (1280×800)

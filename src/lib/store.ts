@@ -1,11 +1,7 @@
-import { promises as fs } from "fs";
-import path from "path";
+import { getBackend } from "./storage";
 import { SEED_GIGS, SEED_USERS } from "./seed";
 import type { AppState, Gig, PaymentRecord, UserProfile, GigCategory } from "./types";
 import { BADGE_LADDER } from "./types";
-
-const DATA_DIR = process.env.PIGIGS_DATA_DIR || path.join("/tmp", "pigigs-data");
-const STATE_FILE = path.join(DATA_DIR, "state.json");
 
 function emptyState(): AppState {
   const users: Record<string, UserProfile> = {};
@@ -20,25 +16,24 @@ function emptyState(): AppState {
   };
 }
 
-async function ensureDir() {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-}
-
 export async function readState(): Promise<AppState> {
-  await ensureDir();
-  try {
-    const raw = await fs.readFile(STATE_FILE, "utf8");
-    return JSON.parse(raw) as AppState;
-  } catch {
-    const state = emptyState();
-    await writeState(state);
-    return state;
+  const backend = await getBackend();
+  const raw = await backend.read();
+  if (raw) {
+    try {
+      return JSON.parse(raw) as AppState;
+    } catch {
+      // corrupt document: fall through and re-seed
+    }
   }
+  const state = emptyState();
+  await writeState(state);
+  return state;
 }
 
 export async function writeState(state: AppState): Promise<void> {
-  await ensureDir();
-  await fs.writeFile(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+  const backend = await getBackend();
+  await backend.write(JSON.stringify(state, null, 2));
 }
 
 export async function resetState(): Promise<AppState> {
@@ -134,8 +129,8 @@ export async function createGig(input: {
   posterUid: string;
   posterUsername: string;
 }): Promise<Gig> {
-  const state = await readState();
   await upsertUser(input.posterUid, input.posterUsername);
+  const state = await readState();
   const id = newId("gig");
   const gig: Gig = {
     id,
@@ -187,7 +182,8 @@ export async function claimGig(
   if (!gig) throw new Error("Gig not found");
   if (gig.status !== "funded") throw new Error("Gig is not open for claiming");
   if (gig.posterUid === solverUid) throw new Error("Cannot claim your own gig");
-  await upsertUser(solverUid, solverUsername);
+  // upsertUser persists on its own; keep our in-memory copy in sync so the write below does not drop it
+  state.users[solverUid] = await upsertUser(solverUid, solverUsername);
   gig.status = "claimed";
   gig.solverUid = solverUid;
   gig.solverUsername = solverUsername;
