@@ -3,18 +3,31 @@ import { promises as fs } from "fs";
 import path from "path";
 
 const blobData = new Map<string, string>();
-const getStoreMock = vi.fn((_opts: { name: string; consistency?: string }) => ({
-  get: async (key: string) => blobData.get(key) ?? null,
-  set: async (key: string, value: string) => {
+type StoreOpts = { name: string; consistency?: string; fetch?: typeof fetch };
+type StoreImpl = {
+  get: (key: string, o?: unknown) => Promise<string | null>;
+  set: (key: string, value: string) => Promise<void>;
+};
+const healthyStore = (): StoreImpl => ({
+  get: async (key) => blobData.get(key) ?? null,
+  set: async (key, value) => {
     blobData.set(key, value);
   },
-}));
+});
+const getStoreMock = vi.fn((_opts: StoreOpts): StoreImpl => healthyStore());
 
 vi.mock("@netlify/blobs", () => ({
-  getStore: (opts: { name: string; consistency?: string }) => getStoreMock(opts),
+  getStore: (opts: StoreOpts) => getStoreMock(opts),
 }));
 
-import { getBackend, isNetlifyEnvironment, BLOB_STORE_NAME } from "@/lib/storage";
+import {
+  getBackend,
+  getUnpatchedFetch,
+  isNetlifyEnvironment,
+  resetStorageRuntime,
+  BLOB_STORE_NAME,
+  BLOBS_TIMEOUT_MS,
+} from "@/lib/storage";
 import {
   createGig,
   listGigs,
@@ -33,7 +46,9 @@ beforeEach(() => {
   for (const k of ENV_KEYS) delete process.env[k];
   process.env.PIGIGS_DATA_DIR = `/tmp/pigigs-storage-${process.pid}-${Math.random().toString(36).slice(2)}`;
   blobData.clear();
-  getStoreMock.mockClear();
+  getStoreMock.mockReset();
+  getStoreMock.mockImplementation(() => healthyStore());
+  resetStorageRuntime();
 });
 
 afterEach(async () => {
@@ -65,19 +80,151 @@ describe("backend selection", () => {
     process.env.NETLIFY = "true";
     const backend = await getBackend();
     expect(backend.kind).toBe("netlify-blobs");
-    expect(getStoreMock).toHaveBeenCalledWith({ name: BLOB_STORE_NAME, consistency: "strong" });
+    await backend.read();
+    expect(getStoreMock).toHaveBeenCalledTimes(1);
+    const opts = getStoreMock.mock.calls[0][0];
+    expect(opts.name).toBe(BLOB_STORE_NAME);
+    expect(opts.consistency).toBe("strong");
+    expect(typeof opts.fetch).toBe("function");
     expect(BLOB_STORE_NAME).toBe("pigigs-data");
   });
+});
 
-  it("falls back to the filesystem when Blobs cannot be configured", async () => {
-    process.env.NETLIFY_BLOBS_CONTEXT = "bad";
-    getStoreMock.mockImplementationOnce(() => {
+describe("unpatched fetch", () => {
+  it("prefers the Netlify runtime's stashed pre-Next-patch fetch", () => {
+    const sym = Symbol.for("nf-not-patched-fetch");
+    const g = globalThis as unknown as Record<symbol, unknown>;
+    const before = g[sym];
+    const stub = vi.fn();
+    g[sym] = stub;
+    try {
+      expect(getUnpatchedFetch()).toBe(stub);
+    } finally {
+      if (before === undefined) delete g[sym];
+      else g[sym] = before;
+    }
+  });
+
+  it("falls back to fetch._nextOriginalFetch and opts out of the Next data cache", async () => {
+    const original = vi.fn(async () => new Response("ok"));
+    const realFetch = globalThis.fetch;
+    const patched = Object.assign(vi.fn(), { _nextOriginalFetch: original });
+    globalThis.fetch = patched as unknown as typeof fetch;
+    try {
+      await getUnpatchedFetch()("https://example.test/x");
+      expect(patched).not.toHaveBeenCalled();
+      expect(original).toHaveBeenCalledTimes(1);
+      const init = (original.mock.calls[0] as unknown as [string, { next?: { internal?: boolean } }])[1];
+      expect(init.next?.internal).toBe(true);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
+describe("Netlify Blobs resilience", () => {
+  beforeEach(() => {
+    process.env.NETLIFY = "true";
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("falls back immediately when Blobs cannot be configured", async () => {
+    getStoreMock.mockImplementation(() => {
       throw new Error("MissingBlobsEnvironmentError");
     });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const backend = await getBackend();
-    expect(backend.kind).toBe("filesystem");
-    warn.mockRestore();
+    const started = Date.now();
+    const gigs = await listGigs();
+    expect(gigs.length).toBeGreaterThanOrEqual(6);
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it("does not hang when a Blobs read never settles: aborts at the deadline and serves seed data", async () => {
+    let abortedSignal: AbortSignal | undefined;
+    getStoreMock.mockImplementation((opts) => ({
+      get: () =>
+        new Promise<string | null>((_resolve, reject) => {
+          // simulates a stalled request that only ends when the deadline aborts it
+          opts.fetch!("https://blobs.test/stall").catch(reject);
+        }),
+      set: async () => {},
+    }));
+    const realFetch = globalThis.fetch;
+    const stalled = vi.fn((_u: unknown, init?: RequestInit) => {
+      abortedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener("abort", () => rej(new Error("aborted")));
+      });
+    });
+    const sym = Symbol.for("nf-not-patched-fetch");
+    (globalThis as unknown as Record<symbol, unknown>)[sym] = stalled;
+    try {
+      const started = Date.now();
+      const gigs = await listGigs();
+      const took = Date.now() - started;
+      expect(gigs.length).toBeGreaterThanOrEqual(6);
+      expect(took).toBeGreaterThanOrEqual(BLOBS_TIMEOUT_MS - 200);
+      expect(took).toBeLessThan(BLOBS_TIMEOUT_MS + 1500);
+      expect(abortedSignal?.aborted).toBe(true);
+    } finally {
+      delete (globalThis as unknown as Record<symbol, unknown>)[sym];
+      globalThis.fetch = realFetch;
+    }
+  }, 15000);
+
+  it("opens a circuit breaker so later calls skip Blobs and stay fast, state still persists", async () => {
+    getStoreMock.mockImplementation(() => ({
+      get: async () => {
+        throw new Error("boom");
+      },
+      set: async () => {
+        throw new Error("boom");
+      },
+    }));
+    await listGigs(); // trips the breaker (error, not timeout)
+    const callsAfterTrip = getStoreMock.mock.calls.length;
+    const started = Date.now();
+    const gig = await createGig({
+      title: "Degraded gig",
+      description: "d",
+      category: "Design",
+      rewardPi: 1,
+      turnaroundHours: 1,
+      checklist: [{ label: "x", required: true }],
+      posterUid: "p-deg",
+      posterUsername: "pdeg",
+    });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(getStoreMock.mock.calls.length).toBe(callsAfterTrip); // Blobs skipped while open
+    const again = await listGigs();
+    expect(again.some((g) => g.id === gig.id)).toBe(true); // fallback keeps state
+  });
+
+  it("returns to Blobs after the cooldown and prefers its data", async () => {
+    vi.useFakeTimers();
+    try {
+      let healthy = false;
+      getStoreMock.mockImplementation(() => ({
+        get: async () => {
+          if (!healthy) throw new Error("down");
+          return blobData.get("state.json") ?? null;
+        },
+        set: async (k, v) => {
+          if (!healthy) throw new Error("down");
+          blobData.set(k, v);
+        },
+      }));
+      await readState(); // fails -> breaker opens, seeded in fallback
+      expect(blobData.size).toBe(0);
+      healthy = true;
+      vi.advanceTimersByTime(60_000); // past cooldown
+      await resetState();
+      expect(blobData.has("state.json")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

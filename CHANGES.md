@@ -49,3 +49,9 @@ New local app at `/workspace/pigigs` for **Pi Next Hackathon 2026**.
 - No Netlify/Vercel deploy
 - No secrets committed
 - No spend
+
+## Fix: /api/gigs and /api/streak hang on Netlify (awaiting Mwila approval, not pushed)
+
+**Root cause:** Next.js patches globalThis.fetch inside route handlers. @netlify/blobs captured that patched fetch, and its requests to Netlify Blobs never settled, so readState() hung until the 30s function limit (pages that never touch state kept returning 200). Reproduced locally against the real Blobs API with the previous code (requests hung >25s); reproduced as fixed with the new code (0.5-2s). The Netlify Next.js runtime avoids the same problem by stashing the original fetch under Symbol.for("nf-not-patched-fetch").
+
+**Fix (src/lib/storage.ts):** Blobs now uses the unpatched fetch; each Blobs call has a 3s hard deadline with request abort; a 15s circuit breaker serves from in-memory/\/tmp fallback if Blobs ever stalls, then returns to Blobs automatically. Tests expanded (tests/storage.test.ts, 24 tests total).

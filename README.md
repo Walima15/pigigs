@@ -55,7 +55,7 @@ src/
   hooks/usePi.ts       # Pi SDK loader + auth/payment helpers
   lib/
     store.ts           # marketplace state logic (async)
-    storage.ts         # Netlify Blobs on Netlify, JSON file fallback locally (/tmp/pigigs-data)
+    storage.ts         # Netlify Blobs (unpatched fetch, 3s deadline, circuit-breaker fallback); JSON file locally (/tmp/pigigs-data)
     pi.ts              # Server-side Pi Platform approve/complete
     seed.ts            # Realistic starter gigs
     types.ts
