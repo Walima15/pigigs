@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { AppHeader } from "@/components/AppHeader";
 import { usePiContext } from "@/components/Providers";
@@ -95,6 +96,11 @@ export function ReadinessClient() {
             <li>Submit Mainnet listing after hosting on Netlify / SoloHost</li>
           </ol>
         </div>
+        <p className="text-xs text-muted text-center pt-1">
+          <Link href="/privacy" className="underline">
+            Privacy Policy
+          </Link>
+        </p>
       </section>
     </>
   );
